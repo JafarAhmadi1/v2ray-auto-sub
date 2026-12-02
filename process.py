@@ -8,10 +8,14 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-# کشورهای اولویت‌دار (به ترتیب نمایش در خروجی)
+# کشورهای اولویت‌دار (به ترتیب نمایش)
 PRIORITY_COUNTRIES = ["US", "CA", "DE"]
-# حداکثر تعداد کانفیگ از هر دسته برای تست سرعت دقیق
-MAX_PER_BUCKET_STAGE2 = 20
+
+# تنظیمات سخت‌گیرانه کیفیت برای حذف کانفیگ‌های ضعیف
+MAX_PER_BUCKET_STAGE2 = 25
+MIN_SPEED_MBPS = 2.0
+MAX_DELAY_MS = 600
+
 VALID_SCHEMES = ("vless://", "vmess://", "trojan://", "ss://", "hy2://", "hysteria2://", "tuic://")
 
 
@@ -43,6 +47,65 @@ def dedup_key(link: str) -> str:
     return link.split("#", 1)[0].strip()
 
 
+def detect_transport(link: str) -> tuple[str, bool, str]:
+    """
+    برگرداندن (برچسب نمایشی، آیا برای ایران مناسب است، دسته‌بندی بسته)
+    دسته‌ها: ws_tls | reality | udp | other_tls | blocked
+    """
+    low = link.lower()
+    if low.startswith(("hy2://", "hysteria2://")):
+        return "Hy2", True, "udp"
+    if low.startswith("tuic://"):
+        return "TUIC", True, "udp"
+    if low.startswith("ss://"):
+        if "plugin=" in low:
+            return "SS-Plugin", True, "other_tls"
+        return "SS-Plain", False, "blocked"
+
+    if low.startswith("vmess://"):
+        body = link[8:].split("#", 1)[0].strip()
+        try:
+            padded = body + "=" * (-len(body) % 4)
+            obj = json.loads(base64.b64decode(padded).decode("utf-8", errors="ignore"))
+            net = str(obj.get("net", "tcp")).lower()
+            tls = str(obj.get("tls", "")).lower()
+            if tls == "tls":
+                if net == "ws":
+                    return "WS-TLS", True, "ws_tls"
+                if net == "grpc":
+                    return "gRPC-TLS", True, "ws_tls"
+                if net in ("xhttp", "splithttp", "httpupgrade"):
+                    return f"{net.upper()}-TLS", True, "ws_tls"
+                return f"{net.upper()}-TLS", True, "other_tls"
+            return f"{net.upper()}-NoTLS", False, "blocked"
+        except Exception:
+            return "VMess", False, "blocked"
+
+    # VLESS and Trojan
+    try:
+        parsed = urllib.parse.urlsplit(link)
+        qs = {k.lower(): v[0].lower() for k, v in urllib.parse.parse_qs(parsed.query).items() if v}
+        sec = qs.get("security", "")
+        t_type = qs.get("type", "tcp")
+
+        if sec == "reality":
+            return "Reality", True, "reality"
+
+        is_tls = (sec == "tls") or (low.startswith("trojan://") and sec != "none")
+        if is_tls:
+            if t_type == "ws":
+                return "WS-TLS", True, "ws_tls"
+            if t_type == "grpc":
+                return "gRPC-TLS", True, "ws_tls"
+            if t_type in ("xhttp", "splithttp", "httpupgrade"):
+                return f"{t_type.upper()}-TLS", True, "ws_tls"
+            return "TCP-TLS", True, "other_tls"
+
+        return "NoTLS", False, "blocked"
+    except Exception:
+        return "Unknown", False, "blocked"
+
+
 def prepare_sources():
     if not Path("sources.txt").exists():
         print("sources.txt not found!")
@@ -65,16 +128,20 @@ def prepare_sources():
             text = decode_b64_text(raw)
             for line in text.splitlines():
                 line = line.strip()
-                if line.startswith(VALID_SCHEMES):
-                    key = dedup_key(line)
-                    if key not in seen:
-                        seen.add(key)
-                        configs.append(line)
+                if not line.startswith(VALID_SCHEMES):
+                    continue
+                _, iran_friendly, _ = detect_transport(line)
+                if not iran_friendly:
+                    continue
+                key = dedup_key(line)
+                if key not in seen:
+                    seen.add(key)
+                    configs.append(line)
         except Exception as e:
             print(f"Failed to fetch {url}: {e}")
 
     Path("raw_configs.txt").write_text("\n".join(configs), encoding="utf-8")
-    print(f"Total unique configs prepared: {len(configs)}")
+    print(f"Total unique Iran-friendly configs prepared: {len(configs)}")
 
 
 def extract_host(link: str) -> str:
@@ -157,7 +224,17 @@ def parse_csv(filename: str) -> list[dict]:
             cc = m.group(1) if m else ""
             if cc in ("XX", "NA", ""):
                 cc = ""
-            rows.append({"link": link, "delay": delay, "download": dl, "cc": cc})
+            label, iran_friendly, category = detect_transport(link)
+            if not iran_friendly:
+                continue
+            rows.append({
+                "link": link,
+                "delay": delay,
+                "download": dl,
+                "cc": cc,
+                "label": label,
+                "category": category,
+            })
     return rows
 
 
@@ -178,6 +255,8 @@ def select_candidates():
         Path("candidates.txt").write_text("", encoding="utf-8")
         return
 
+    # فقط سرورهایی که در گیت‌هاب تاخیر معقول دارند انتخاب می‌شوند
+    rows = [r for r in rows if 0 < r["delay"] <= MAX_DELAY_MS] or rows
     resolve_countries(rows)
     rows.sort(key=lambda x: x["delay"])
 
@@ -237,18 +316,27 @@ def build_outputs():
         print("No working configs found.")
         return
 
-    resolve_countries(rows)
+    # فیلتر سخت‌گیرانه کیفیت: حذف سرورهای بدون سرعت یا خیلی کند
+    quality_rows = [
+        r for r in rows
+        if 0 < r["delay"] <= MAX_DELAY_MS and r["download"] >= MIN_SPEED_MBPS
+    ]
+    if len(quality_rows) < 5:
+        quality_rows = [r for r in rows if 0 < r["delay"] <= 1000 and r["download"] > 0]
+    if not quality_rows:
+        quality_rows = rows
+
+    resolve_countries(quality_rows)
 
     grouped = {cc: [] for cc in PRIORITY_COUNTRIES}
     grouped["OTHER"] = []
-    for r in rows:
+    for r in quality_rows:
         cc = r["cc"]
         if cc in grouped:
             grouped[cc].append(r)
         else:
             grouped["OTHER"].append(r)
 
-    # مرتب‌سازی هر گروه: اول بیشترین سرعت دانلود، سپس کمترین پینگ
     for key in grouped:
         grouped[key].sort(key=lambda x: (-x["download"], x["delay"]))
 
@@ -257,10 +345,11 @@ def build_outputs():
         for idx, item in enumerate(items, 1):
             cc = item["cc"]
             flag = iso_to_flag(cc)
+            lbl = item["label"]
             if item["download"] > 0:
-                name = f"{flag} {cc} #{idx} | ⚡ {item['download']:.1f} Mbps | 📶 {item['delay']}ms"
+                name = f"{flag} {cc} #{idx} | {lbl} | ⚡ {item['download']:.1f} Mbps | 📶 {item['delay']}ms"
             else:
-                name = f"{flag} {cc} #{idx} | 📶 {item['delay']}ms"
+                name = f"{flag} {cc} #{idx} | {lbl} | 📶 {item['delay']}ms"
             out.append(rename_link(item["link"], name))
         return out
 
@@ -275,6 +364,14 @@ def build_outputs():
     priority_links = us_links + ca_links + de_links
     all_links = priority_links + other_links
 
+    # بسته‌بندی جداگانه بر اساس نوع پروتکل (مناسب اپراتورهای مختلف)
+    ordered_items = (
+        grouped["US"] + grouped["CA"] + grouped["DE"] + grouped["OTHER"]
+    )
+    ws_tls_items = [r for r in ordered_items if r["category"] == "ws_tls"]
+    reality_items = [r for r in ordered_items if r["category"] == "reality"]
+    udp_items = [r for r in ordered_items if r["category"] == "udp"]
+
     (subs_dir / "us.txt").write_text("\n".join(us_links), encoding="utf-8")
     (subs_dir / "ca.txt").write_text("\n".join(ca_links), encoding="utf-8")
     (subs_dir / "de.txt").write_text("\n".join(de_links), encoding="utf-8")
@@ -282,7 +379,14 @@ def build_outputs():
     (subs_dir / "priority.txt").write_text("\n".join(priority_links), encoding="utf-8")
     (subs_dir / "all.txt").write_text("\n".join(all_links), encoding="utf-8")
 
-    print(f"Done! US={len(us_links)}, CA={len(ca_links)}, DE={len(de_links)}, Others={len(other_links)}")
+    (subs_dir / "ws_tls.txt").write_text("\n".join(format_list(ws_tls_items)), encoding="utf-8")
+    (subs_dir / "reality.txt").write_text("\n".join(format_list(reality_items)), encoding="utf-8")
+    (subs_dir / "udp.txt").write_text("\n".join(format_list(udp_items)), encoding="utf-8")
+
+    print(
+        f"Done! US={len(us_links)}, CA={len(ca_links)}, DE={len(de_links)}, "
+        f"Others={len(other_links)} | WS-TLS={len(ws_tls_items)}, Reality={len(reality_items)}, UDP={len(udp_items)}"
+    )
 
 
 if __name__ == "__main__":
