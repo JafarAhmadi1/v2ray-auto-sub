@@ -17,9 +17,11 @@ jobs:
 
       - name: Download xray-knife
         run: |
-          wget -q https://github.com/lilendian0x00/xray-knife/releases/latest/download/Xray-knife-linux-64.zip
-          unzip -o Xray-knife-linux-64.zip
-          chmod +x Xray-knife-linux/xray-knife
+          mkdir -p /tmp/xk
+          wget -q https://github.com/lilendian0x00/xray-knife/releases/latest/download/Xray-knife-linux-64.zip -O /tmp/xk/xk.zip
+          unzip -o /tmp/xk/xk.zip -d /tmp/xk
+          find /tmp/xk -type f -name "xray-knife" -exec cp {} /tmp/xray-knife \;
+          chmod +x /tmp/xray-knife
 
       - name: Prepare configs from all sources
         run: python3 process.py prepare
@@ -27,22 +29,24 @@ jobs:
       - name: Stage 1 - Fast latency and country check
         run: |
           if [ -s raw_configs.txt ]; then
-            ./Xray-knife-linux/xray-knife http -f raw_configs.txt -t 60 --rip --sort -x csv -o alive.csv || true
+            /tmp/xray-knife http -f raw_configs.txt -t 60 --rip --sort -x csv -o alive.csv || true
           fi
           python3 process.py select
 
       - name: Stage 2 - Speedtest top prioritized configs
         run: |
           if [ -s candidates.txt ]; then
-            ./Xray-knife-linux/xray-knife http -f candidates.txt -t 15 --speedtest --rip --sort -x csv -o tested.csv || true
+            /tmp/xray-knife http -f candidates.txt -t 15 --speedtest --rip --sort -x csv -o tested.csv || true
           fi
           python3 process.py build
 
       - name: Commit and push results
         run: |
-          rm -rf Xray-knife-linux* raw_configs.txt alive.csv candidates.txt tested.csv
+          rm -rf raw_configs.txt alive.csv candidates.txt tested.csv
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add subs/
-          git diff --staged --quiet || git commit -m "Update categorized V2Ray subscriptions"
-          git push
+          if [ -d subs ]; then
+            git add subs/
+            git diff --staged --quiet || git commit -m "Update categorized V2Ray subscriptions"
+            git push
+          fi
